@@ -1,0 +1,220 @@
+#!/bin/bash
+# Runs as root after the .pkg is installed.
+# 1. Installs the latest OpenCode Desktop into /Applications
+# 2. Installs the latest OpenCode CLI into /usr/local/bin
+# 3. Optionally prompts for a PulakAI key and writes the user's OpenCode config/auth
+# 4. Launches OpenCode Desktop as the logged-in user
+set -uo pipefail
+
+LOG=/var/log/pulakcode-install.log
+exec >>"$LOG" 2>&1
+echo "== PulakCode postinstall $(date) =="
+
+REPO="anomalyco/opencode"
+RELEASE_API="https://api.github.com/repos/${REPO}/releases/latest"
+PULAK_BASE_URL="https://api.pulakai.com/v1"
+PULAK_MODEL="pulakai/pulakai"
+DESKTOP_APP_NAME="OpenCode.app"
+
+WORK="$(mktemp -d /tmp/pulakcode.XXXXXX)"
+MOUNT_POINT="$WORK/mnt"
+cleanup() {
+  if mount | grep -q "$MOUNT_POINT"; then hdiutil detach -quiet "$MOUNT_POINT" || true; fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+warn() { echo "WARNING: $*"; }
+
+# --- Identify the logged-in user (installer runs as root) --------------------
+CONSOLE_USER="$(stat -f "%Su" /dev/console)"
+if [[ -z "$CONSOLE_USER" || "$CONSOLE_USER" == "root" || "$CONSOLE_USER" == "loginwindow" ]]; then
+  echo "ERROR: No logged-in console user found; cannot write user config."
+  exit 1
+fi
+USER_HOME="$(dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
+USER_HOME="${USER_HOME:-/Users/$CONSOLE_USER}"
+USER_UID="$(id -u "$CONSOLE_USER")"
+echo "Console user: $CONSOLE_USER ($USER_HOME)"
+
+# --- Detect architecture -----------------------------------------------------
+case "$(uname -m)" in
+  arm64)  ARCH_RE="(arm64|aarch64|universal)" ;;
+  x86_64) ARCH_RE="(x64|x86_64|amd64|universal)" ;;
+  *) echo "ERROR: unsupported architecture $(uname -m)"; exit 1 ;;
+esac
+echo "Architecture: $(uname -m)"
+
+# --- Find latest release assets ----------------------------------------------
+RELEASE_JSON="$(curl -fsSL --retry 3 -H "User-Agent: PulakCode-Installer" "$RELEASE_API" || true)"
+if [[ -z "$RELEASE_JSON" ]]; then
+  warn "Could not reach GitHub release API; skipping OpenCode download."
+  URLS=""
+else
+  URLS="$(grep -o '"browser_download_url": *"[^"]*"' <<<"$RELEASE_JSON" | cut -d'"' -f4)"
+fi
+
+pick_url() { grep -Ei "$1" <<<"$URLS" | head -n1 || true; }
+
+case "$(uname -m)" in
+  arm64)
+    RELEASE_ARCH="arm64"
+    ;;
+  x86_64)
+    RELEASE_ARCH="x64"
+    ;;
+esac
+
+DESKTOP_TAR_URL="$(pick_url "opencode-desktop-mac-${RELEASE_ARCH}\\.app\\.tar\\.gz$")"
+DESKTOP_DMG_URL="$(pick_url "opencode-desktop-mac-${RELEASE_ARCH}.*\\.dmg$")"
+CLI_URL="$(pick_url "opencode-darwin-${RELEASE_ARCH}\\.zip$")"
+echo "Desktop tarball: ${DESKTOP_TAR_URL:-<none>}"
+echo "Desktop DMG fallback: ${DESKTOP_DMG_URL:-<none>}"
+echo "CLI asset: ${CLI_URL:-<none>}"
+
+# --- Desktop app -------------------------------------------------------------
+install_desktop() {
+  local dest="/Applications/$DESKTOP_APP_NAME"
+  if [[ -n "$DESKTOP_TAR_URL" ]]; then
+    local archive="$WORK/desktop.app.tar.gz"
+    curl -fSL --retry 3 -o "$archive" "$DESKTOP_TAR_URL" || { warn "Desktop tarball download failed."; return 1; }
+    rm -rf "$dest"
+    tar -xzf "$archive" -C /Applications || { warn "Could not extract Desktop app into /Applications."; return 1; }
+  elif [[ -n "$DESKTOP_DMG_URL" ]]; then
+    local dmg="$WORK/desktop.dmg"
+    curl -fSL --retry 3 -o "$dmg" "$DESKTOP_DMG_URL" || { warn "Desktop DMG download failed."; return 1; }
+    mkdir -p "$MOUNT_POINT"
+    hdiutil attach -nobrowse -readonly -quiet -mountpoint "$MOUNT_POINT" "$dmg" || { warn "Could not mount DMG."; return 1; }
+    local app
+    app="$(find "$MOUNT_POINT" -maxdepth 2 -name 'OpenCode.app' | head -n1)"
+    if [[ -z "$app" ]]; then warn "OpenCode.app not found inside DMG."; return 1; fi
+    rm -rf "$dest"
+    ditto "$app" "$dest" || { warn "Copy to /Applications failed."; return 1; }
+    hdiutil detach -quiet "$MOUNT_POINT" || true
+  else
+    warn "No matching macOS Desktop tarball or DMG found in latest release."
+    return 1
+  fi
+  if [[ -d "$dest" ]]; then
+    xattr -dr com.apple.quarantine "$dest" || warn "Could not strip quarantine from $dest."
+    echo "Installed Desktop: $dest"
+  else
+    warn "OpenCode.app was not present at $dest after extraction."
+    return 1
+  fi
+}
+
+# --- CLI ---------------------------------------------------------------------
+install_cli() {
+  [[ -n "$CLI_URL" ]] || { warn "No opencode-darwin-${RELEASE_ARCH}.zip found in latest release."; return 1; }
+  local archive="$WORK/opencode-darwin-${RELEASE_ARCH}.zip"
+  mkdir -p "$WORK/cli"
+  curl -fSL --retry 3 -o "$archive" "$CLI_URL" || { warn "CLI download failed."; return 1; }
+  unzip -q -o "$archive" -d "$WORK/cli" || { warn "Could not extract CLI ZIP."; return 1; }
+  local bin
+  bin="$(find "$WORK/cli" -type f -name opencode | head -n1)"
+  [[ -n "$bin" ]] || { warn "opencode binary not found in CLI archive."; return 1; }
+  mkdir -p /usr/local/bin
+  install -m 755 "$bin" /usr/local/bin/opencode || { warn "Could not install CLI to /usr/local/bin/opencode."; return 1; }
+  xattr -d com.apple.quarantine /usr/local/bin/opencode 2>/dev/null || true
+  echo "Installed CLI: /usr/local/bin/opencode"
+}
+
+install_desktop || warn "OpenCode Desktop was not installed."
+install_cli     || warn "OpenCode CLI was not installed."
+
+# --- Ask for an optional PulakAI Virtual Key ----------------------------------
+KEY_RESULT="$(sudo -u "$CONSOLE_USER" osascript <<'APPLESCRIPT' 2>/dev/null || true
+set dialogResult to display dialog "Paste your PulakAI Virtual Key (sk-bf-...):" default answer "" buttons {"Skip", "Save"} default button "Save" with hidden answer
+return (button returned of dialogResult) & linefeed & (text returned of dialogResult)
+APPLESCRIPT
+)"
+API_KEY=""
+if [[ "$KEY_RESULT" == Save$'\n'* ]]; then
+  API_KEY="${KEY_RESULT#*$'\n'}"
+  API_KEY="$(printf '%s' "$API_KEY" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+fi
+
+# Escape JSON string content without logging or exposing the entered key.
+json_escape() {
+  local value="$1"
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  value=${value//$'\t'/\\t}
+  value=${value//$'\r'/\\r}
+  value=${value//$'\n'/\\n}
+  printf '%s' "$value"
+}
+
+# --- Write config for the user ------------------------------------------------
+CFG_DIR="$USER_HOME/.config/opencode"
+CFG="$CFG_DIR/opencode.json"
+mkdir -p "$CFG_DIR"
+if [[ -f "$CFG" ]]; then
+  cp "$CFG" "$CFG.bak.$(date +%Y%m%d%H%M%S)"
+  echo "Backed up existing config."
+fi
+if [[ -n "$API_KEY" ]]; then
+  ESCAPED_KEY="$(json_escape "$API_KEY")"
+  cat > "$CFG" <<JSON
+{
+  "\$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "pulakai": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "PulakAI",
+      "options": {
+        "baseURL": "https://api.pulakai.com/v1",
+        "apiKey": "$ESCAPED_KEY"
+      },
+      "models": {
+        "pulakai": {
+          "name": "PulakAI"
+        }
+      }
+    }
+  },
+  "model": "pulakai/pulakai"
+}
+JSON
+  AUTH_DIR="$USER_HOME/.local/share/opencode"
+  AUTH_FILE="$AUTH_DIR/auth.json"
+  mkdir -p "$AUTH_DIR"
+  printf '{"pulakai":{"type":"api","key":"%s"}}\n' "$ESCAPED_KEY" > "$AUTH_FILE"
+  chown -R "$CONSOLE_USER" "$AUTH_DIR"
+  chown "$CONSOLE_USER" "$AUTH_FILE"
+  chmod 600 "$AUTH_FILE"
+  echo "Saved PulakAI credentials for $CONSOLE_USER."
+else
+  cat > "$CFG" <<'JSON'
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "pulakai": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "PulakAI",
+      "options": {
+        "baseURL": "https://api.pulakai.com/v1"
+      },
+      "models": {
+        "pulakai": {
+          "name": "PulakAI"
+        }
+      }
+    }
+  },
+  "model": "pulakai/pulakai"
+}
+JSON
+  echo "No PulakAI key saved."
+fi
+chown -R "$CONSOLE_USER" "$CFG_DIR"
+echo "Wrote config: $CFG"
+
+# --- Launch Desktop as the logged-in user -------------------------------------
+if [[ -d "/Applications/$DESKTOP_APP_NAME" ]]; then
+  launchctl asuser "$USER_UID" open -a "/Applications/$DESKTOP_APP_NAME" || warn "Could not launch OpenCode."
+fi
+
+echo "== PulakCode postinstall finished =="
+exit 0
